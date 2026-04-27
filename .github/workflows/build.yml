@@ -1,0 +1,166 @@
+name: Build - Evidencija KC Bar
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  release:
+    types: [ created ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Build Windows (.exe + Installer)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout kod
+        uses: actions/checkout@v4
+
+      - name: Instaliraj Qt 5.15
+        uses: jurplel/install-qt-action@v3
+        with:
+          version: '5.15.2'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2019_64'
+          cache: true
+          cache-key-prefix: qt-cache
+
+      - name: Postavi MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Kompajluj (qmake + nmake)
+        shell: cmd
+        run: |
+          if not exist build-release mkdir build-release
+          cd build-release
+          qmake ..\EvidencijaKCBar.pro CONFIG+=release CONFIG-=debug
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          nmake
+          if %errorlevel% neq 0 exit /b %errorlevel%
+
+      - name: Prikazi output fajlove
+        shell: cmd
+        run: |
+          dir /s /b build-release\*.exe 2>nul || echo NEMA exe!
+
+      - name: Pripremi deployment (windeployqt)
+        shell: cmd
+        run: |
+          if not exist deploy mkdir deploy
+          copy /Y "build-release\release\EvidencijaKCBar.exe" "deploy\EvidencijaKCBar.exe"
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          windeployqt --release --no-translations --no-system-d3d-compiler --no-quick-import --no-opengl-sw "deploy\EvidencijaKCBar.exe"
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          for /f "delims=" %%i in ('where qmake') do set QMAKE_PATH=%%i
+          for %%i in ("%QMAKE_PATH%") do set QT_BIN_DIR=%%~dpi
+          copy /Y "%QT_BIN_DIR%Qt5PrintSupport.dll" "deploy\Qt5PrintSupport.dll"
+          if not exist deploy\printsupport mkdir deploy\printsupport
+          copy /Y "%QT_BIN_DIR%..\plugins\printsupport\windowsprintersupport.dll" "deploy\printsupport\windowsprintersupport.dll"
+
+      # ── Digitalno potpisivanje self-signed certifikatom ──────────────────────
+      # Ovo ZNATNO smanjuje AV false-positive upozorenja.
+      # Certifikat nije kupljen (za to treba ~100€/god od DigiCert/Sectigo),
+      # ali self-signed potpisivanje već pomaže jer exe nije "unsigned".
+      - name: Kreiraj self-signed certifikat i potpisi exe
+        shell: powershell
+        run: |
+          # Kreiraj self-signed certifikat
+          $cert = New-SelfSignedCertificate `
+            -DnsName "KC Bar" `
+            -CertStoreLocation "Cert:\CurrentUser\My" `
+            -Type CodeSigning `
+            -KeySpec Signature `
+            -KeyUsage DigitalSignature `
+            -FriendlyName "KC Bar Code Signing" `
+            -NotAfter (Get-Date).AddYears(3)
+
+          # Exportuj kao PFX
+          $pwd = ConvertTo-SecureString -String "KCBar2025!" -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath ".\kcbar_sign.pfx" -Password $pwd
+
+          # Potpisi exe sa signtool
+          $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits" `
+            -Recurse -Filter "signtool.exe" | Select-Object -First 1 -ExpandProperty FullName
+
+          & $signtool sign /fd SHA256 /p "KCBar2025!" /f ".\kcbar_sign.pfx" `
+            /d "Evidencija Kljuceva i Filmova KC Bar" `
+            /du "https://github.com/${{ github.repository }}" `
+            "deploy\EvidencijaKCBar.exe"
+
+          Write-Host "Potpisivanje zavrseno."
+
+      - name: Instaliraj Inno Setup
+        shell: cmd
+        run: choco install innosetup --no-progress -y
+
+      - name: Napravi Windows Installer
+        shell: cmd
+        run: |
+          if not exist release mkdir release
+          xcopy /E /I /Y deploy\* release\
+          copy /Y icon.ico release\icon.ico 2>nul || echo ok
+          "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+          if %errorlevel% neq 0 exit /b %errorlevel%
+
+      # Potpisi i installer
+      - name: Potpisi Installer
+        shell: powershell
+        run: |
+          $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits" `
+            -Recurse -Filter "signtool.exe" | Select-Object -First 1 -ExpandProperty FullName
+          $installer = Get-ChildItem ".\installer_output\*.exe" | Select-Object -First 1
+          & $signtool sign /fd SHA256 /p "KCBar2025!" /f ".\kcbar_sign.pfx" `
+            /d "Evidencija Kljuceva i Filmova KC Bar - Setup" `
+            /du "https://github.com/${{ github.repository }}" `
+            $installer.FullName
+          Write-Host "Installer potpisan: $($installer.Name)"
+
+      - name: Upload - Portabl EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: EvidencijaKCBar-Windows-Portable
+          path: deploy\
+          retention-days: 30
+
+      - name: Upload - Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: EvidencijaKCBar-Installer
+          path: installer_output\*.exe
+          retention-days: 30
+
+      - name: Priloži uz GitHub Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: installer_output/*.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-linux:
+    name: Build Linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout kod
+        uses: actions/checkout@v4
+      - name: Instaliraj Qt5
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            qtbase5-dev qtbase5-dev-tools libqt5gui5 libqt5widgets5 libqt5printsupport5
+      - name: Kompajluj
+        run: |
+          mkdir build-linux && cd build-linux
+          qmake ../EvidencijaKCBar.pro CONFIG+=release
+          make -j$(nproc)
+      - name: Upload - Linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: EvidencijaKCBar-Linux
+          path: build-linux/EvidencijaKCBar
+          retention-days: 14
